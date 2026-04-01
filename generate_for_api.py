@@ -2,6 +2,7 @@ import os
 import numpy as np
 import torch
 import sys # For sys.path manipulation if absolutely needed, though ideally avoided.
+from types import SimpleNamespace
 
 # Assuming MDM utilities are in sibling directories like 'utils', 'data_loaders'
 # This structure relies on 'MDM/' being in sys.path, which main.py should handle.
@@ -9,15 +10,66 @@ from utils.fixseed import fixseed
 from utils.parser_util import generate_args # To get default args if needed.
 from utils.model_util import create_model_and_diffusion, load_saved_model
 from utils import dist_util
-from utils.sampler_util import ClassifierFreeSampleModel # AutoRegressiveSampler might be needed if that feature is used.
+from utils.sampler_util import ClassifierFreeSampleModel, AutoRegressiveSampler
 from data_loaders.get_data import get_dataset_loader
 from data_loaders.humanml.scripts.motion_process import recover_from_ric
+from data_loaders.humanml.utils.get_opt import get_opt
 # paramUtil and plot_script are for visualization, not directly needed for core generation for API
 # from data_loaders.humanml.utils import paramUtil
 from data_loaders.tensors import collate
 
 
 MDM_INITIALIZED_ARGS = None
+
+
+class _InvTransformOnly:
+    """Minimal replacement for t2m_dataset used by API inference."""
+
+    def __init__(self, mean: np.ndarray, std: np.ndarray):
+        self.mean = mean
+        self.std = std
+
+    def inv_transform(self, data):
+        return data * self.std + self.mean
+
+
+class _LightweightDatasetWrapper:
+    """Expose only attributes needed by model creation and post-processing."""
+
+    def __init__(self, mean: np.ndarray, std: np.ndarray):
+        self.num_actions = 1
+        self.t2m_dataset = _InvTransformOnly(mean, std)
+
+
+class _LightweightDataWrapper:
+    def __init__(self, dataset_wrapper):
+        self.dataset = dataset_wrapper
+
+
+def _create_lightweight_data_for_api(args):
+    """
+    Build a lightweight data object for inference without scanning entire dataset.
+    This avoids expensive startup on network-backed volumes (e.g. Modal Volumes).
+    """
+    if args.dataset not in ["humanml", "kit"]:
+        # Fallback to original behavior for unsupported datasets.
+        return get_dataset_loader(
+            name=args.dataset,
+            batch_size=args.batch_size,
+            num_frames=getattr(args, "max_frames", 196),
+            hml_mode="text_only",
+            fixed_len=True,
+        )
+
+    dataset_opt_path = "./dataset/humanml_opt.txt" if args.dataset == "humanml" else "./dataset/kit_opt.txt"
+    opt = get_opt(dataset_opt_path, dist_util.dev())
+    mean_path = os.path.join(opt.data_root, "Mean.npy")
+    std_path = os.path.join(opt.data_root, "Std.npy")
+
+    print(f"Loading lightweight normalization stats: mean={mean_path}, std={std_path}")
+    mean = np.load(mean_path)
+    std = np.load(std_path)
+    return _LightweightDataWrapper(_LightweightDatasetWrapper(mean, std))
 
 def initialize_mdm(args):
     """
@@ -32,32 +84,9 @@ def initialize_mdm(args):
     dist_util.setup_dist(args.device)
 
     # --- Load Dataset ---
-    print("Loading dataset for MDM...")
-    # n_frames for load_dataset: This is data.fixed_length.
-    # It's often linked to motion_length * fps. For init, use a representative or max value.
-    # The actual n_frames for generation will be calculated per request.
-    # max_frames is the max sequence length the dataset loader can handle.
-    # Let's use args.max_frames if available, or a common default like 196.
-    max_frames_for_loader = getattr(args, 'max_frames', 196)
-    # n_frames_for_loader: This is data.fixed_length which get_dataset_loader sets.
-    # We can use a typical motion length for this initial setup.
-    # E.g. if typical motion_length is 6s and fps is 20, then 120.
-    # This might not be strictly necessary if data.fixed_length is reset/unused by parts we need.
-    # For HumanML3D, num_frames (max_frames_for_loader) is key for HumanML3D class init.
-    n_frames_for_loader = getattr(args, 'motion_length', 6.0) * getattr(args, 'fps', 20) # fps depends on dataset
-    if args.dataset == 'kit':
-        n_frames_for_loader = getattr(args, 'motion_length', 6.0) * 12.5
-
-
-    data = get_dataset_loader(name=args.dataset,
-                              batch_size=args.batch_size, # Will be 1 for API use mostly
-                              num_frames=max_frames_for_loader,
-                              # For t2m, hml_mode is 'text_only' if not using prefix.
-                              # If API might support prefix later, 'train' might be needed.
-                              hml_mode='text_only',
-                              fixed_len=True, #MDM code sets data.fixed_length = n_frames. get_data.py uses fixed_len to set self.fixed_len for humanml dataset
-                              )
-    print(f"Dataset loaded. Sample HML mode: {data.dataset.hml_mode if hasattr(data, 'dataset') and hasattr(data.dataset, 'hml_mode') else 'N/A'}")
+    print("Loading lightweight data context for MDM...")
+    data = _create_lightweight_data_for_api(args)
+    print("Lightweight data context loaded.")
 
 
     # --- Create Model and Diffusion ---
@@ -85,13 +114,67 @@ def initialize_mdm(args):
     return model, diffusion, data
 
 
+def _prepare_model_kwargs(model, text_prompt, n_frames, guidance_param, mdm_init_args, sampler_mode):
+    batch_size = 1
+    if sampler_mode == "dip":
+        collate_args = [{
+            'inp': torch.zeros(mdm_init_args.pred_len),
+            'tokens': None,
+            'lengths': mdm_init_args.pred_len,
+            'text': text_prompt,
+            'prefix': torch.zeros(model.njoints, model.nfeats, mdm_init_args.context_len),
+        }]
+    else:
+        collate_args = [{'inp': torch.zeros(n_frames), 'tokens': None, 'lengths': n_frames, 'text': text_prompt}]
+
+    _, model_kwargs = collate(collate_args)
+    for k, v in model_kwargs['y'].items():
+        if torch.is_tensor(v):
+            model_kwargs['y'][k] = v.to(dist_util.dev())
+
+    if guidance_param != 1.0:
+        model_kwargs['y']['scale'] = torch.ones(batch_size, device=dist_util.dev()) * guidance_param
+    return model_kwargs
+
+
+def _sample_motion(model, diffusion, model_kwargs, n_frames, mdm_init_args, sampler_mode):
+    if sampler_mode == "dip":
+        sample_fn = AutoRegressiveSampler(
+            SimpleNamespace(
+                pred_len=mdm_init_args.pred_len,
+                context_len=mdm_init_args.context_len,
+                autoregressive_include_prefix=False,
+            ),
+            diffusion.p_sample_loop,
+            required_frames=n_frames,
+        ).sample
+    else:
+        sample_fn = diffusion.p_sample_loop
+
+    motion_shape = (1, model.njoints, model.nfeats, n_frames)
+    sample = sample_fn(
+        model,
+        motion_shape,
+        clip_denoised=False,
+        model_kwargs=model_kwargs,
+        skip_timesteps=0,
+        init_image=None,
+        progress=False,
+        dump_steps=None,
+        noise=None,
+        const_noise=False,
+    )
+    return sample
+
+
 def generate_motion_from_loaded_state(
     model, diffusion, data, # Pre-loaded components
     text_prompt: str,
     motion_length_seconds: float,
     guidance_param: float,
     seed: int,
-    mdm_init_args # The args object used during initialize_mdm
+    mdm_init_args, # The args object used during initialize_mdm
+    sampler_mode: str = "mdm",
 ):
     """
     Generates motion using the pre-loaded model, diffusion, and data.
@@ -112,55 +195,51 @@ def generate_motion_from_loaded_state(
     n_frames = min(max_frames, int(motion_length_seconds * fps))
     batch_size = 1 # We generate one sample at a time
 
-    print(f"Parameters: motion_length={motion_length_seconds}s, fps={fps}, n_frames={n_frames}, guidance={guidance_param}, seed={seed}")
+    print(f"Parameters: motion_length={motion_length_seconds}s, fps={fps}, n_frames={n_frames}, guidance={guidance_param}, seed={seed}, mode={sampler_mode}")
 
     # --- Prepare Model Keyword Arguments (model_kwargs) ---
-    texts = [text_prompt]
-    collate_args = [{'inp': torch.zeros(n_frames), 'tokens': None, 'lengths': n_frames, 'text': texts[0]}]
-    _, model_kwargs = collate(collate_args)
-
-    # Move model_kwargs tensors to the correct device
-    for k, v in model_kwargs['y'].items():
-        if torch.is_tensor(v):
-            model_kwargs['y'][k] = v.to(dist_util.dev())
-    
-    # Add guidance scale to batch
-    if guidance_param != 1.0:
-        model_kwargs['y']['scale'] = torch.ones(batch_size, device=dist_util.dev()) * guidance_param
+    model_kwargs = _prepare_model_kwargs(
+        model=model,
+        text_prompt=text_prompt,
+        n_frames=n_frames,
+        guidance_param=guidance_param,
+        mdm_init_args=mdm_init_args,
+        sampler_mode=sampler_mode,
+    )
 
     # Encode text prompt
     # model.encode_text is available on the (potentially wrapped) model
     print("Encoding text prompt...")
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+        torch.cuda.reset_peak_memory_stats()
     with torch.no_grad(): # Ensure no gradients are computed for text encoding
         model_kwargs['y']['text_embed'] = model.encode_text(model_kwargs['y']['text'])
     print("Text prompt encoded.")
 
     # --- Perform Sampling ---
-    sample_fn = diffusion.p_sample_loop # Assuming standard sampling, not autoregressive for API
-
-    motion_shape = (batch_size, model.njoints, model.nfeats, n_frames)
-
-    print(f"Starting sampling with shape: {motion_shape}...")
+    print(f"Starting sampling...")
     sample_time_start = torch.cuda.Event(enable_timing=True)
     sample_time_end = torch.cuda.Event(enable_timing=True)
     sample_time_start.record()
 
-    sample = sample_fn(
-        model,
-        motion_shape,
-        clip_denoised=False,
+    sample = _sample_motion(
+        model=model,
+        diffusion=diffusion,
         model_kwargs=model_kwargs,
-        skip_timesteps=0,
-        init_image=None, # Not used for text-to-motion
-        progress=False,  # Disable progress bar for server
-        dump_steps=None,
-        noise=None,
-        const_noise=False,
+        n_frames=n_frames,
+        mdm_init_args=mdm_init_args,
+        sampler_mode=sampler_mode,
     )
     sample_time_end.record()
     torch.cuda.synchronize()
     el_time = sample_time_start.elapsed_time(sample_time_end)
     print(f"Sampling finished (took {el_time / 1000.0:.2f}s).")
+    peak_allocated_mb = 0.0
+    peak_reserved_mb = 0.0
+    if torch.cuda.is_available():
+        peak_allocated_mb = torch.cuda.max_memory_allocated() / (1024 ** 2)
+        peak_reserved_mb = torch.cuda.max_memory_reserved() / (1024 ** 2)
 
 
     # --- Post-process: Recover XYZ positions ---
@@ -246,5 +325,12 @@ def generate_motion_from_loaded_state(
     # For a single sample (bs=1), squeeze the batch dimension.
     motion_data_np = sample.squeeze(0).cpu().numpy() # Shape: [njoints, 3, nframes]
 
-    print(f"--- Motion generation complete. Output shape: {motion_data_np.shape} ---")
-    return motion_data_np 
+    metrics = {
+        "sampler_mode": sampler_mode,
+        "sample_seconds": el_time / 1000.0,
+        "peak_allocated_mb": peak_allocated_mb,
+        "peak_reserved_mb": peak_reserved_mb,
+        "n_frames": n_frames,
+    }
+    print(f"--- Motion generation complete. Output shape: {motion_data_np.shape}, metrics: {metrics} ---")
+    return motion_data_np, metrics
